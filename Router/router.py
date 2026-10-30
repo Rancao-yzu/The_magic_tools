@@ -4,7 +4,7 @@
 
 用途：在多网卡环境下分流网络流量
   - 默认流量(A)：所有普通网络请求走此网卡（即"99%"的部分）
-  - 内网流量(B)：仅访问公司内网 10.68.100.x 走此网卡（即"1%"的部分）
+  - 内网流量(B)：仅访问公司内网 10.68.100.x 以及 HR 网站 10.28.3.x 走此网卡（即"1%"的部分）
 
 使用方法：python3 router.py
 （执行路由变更时若非 root 会自动通过 pkexec 提权弹窗）
@@ -19,6 +19,9 @@ from tkinter import messagebox, ttk
 
 # 公司内网目标网段（访问此网段的流量走 B）
 DEFAULT_INTERNAL_NET = "10.68.100.0/24"
+
+# HR 网站内网网段（访问此网段的流量也走 B）
+HR_INTERNAL_NET = "10.28.3.0/24"
 
 # 需要排除的虚拟网卡
 EXCLUDE_IFACES = {"lo", "docker0"}
@@ -177,13 +180,14 @@ class RouterApp:
         self.root = root
         root.title("路由设置")
         root.configure(bg=BG)
-        root.geometry("900x520")
+        root.geometry("900x560")
 
         self.ifaces = []             # 当前 UP 网卡列表
         self.display_to_iface = {}   # 友好名 -> 接口名 的映射
         self.var_a = tk.StringVar()  # 默认网络(A) 选中网卡
         self.var_b = tk.StringVar()  # 内网网络(B) 选中网卡
         self.var_net = tk.StringVar(value=DEFAULT_INTERNAL_NET)
+        self.var_hr_net = tk.StringVar(value=HR_INTERNAL_NET)
 
         self._build_ui()
         self.refresh()
@@ -226,6 +230,15 @@ class RouterApp:
         net_frame.pack(fill="x", pady=4)
         tk.Label(net_frame, text="内网目标网段:", bg=BG, fg=FG).pack(side="left")
         tk.Entry(net_frame, textvariable=self.var_net, width=24,
+                 bg=BG, fg=FG, insertbackground=FG, relief="flat",
+                 highlightthickness=1, highlightbackground=LINE,
+                 highlightcolor=LINE).pack(side="left", padx=(8, 0))
+
+        # HR 内网网段
+        hr_frame = tk.Frame(left, bg=BG)
+        hr_frame.pack(fill="x", pady=4)
+        tk.Label(hr_frame, text="HR 内网网段:", bg=BG, fg=FG).pack(side="left")
+        tk.Entry(hr_frame, textvariable=self.var_hr_net, width=24,
                  bg=BG, fg=FG, insertbackground=FG, relief="flat",
                  highlightthickness=1, highlightbackground=LINE,
                  highlightcolor=LINE).pack(side="left", padx=(8, 0))
@@ -299,6 +312,7 @@ class RouterApp:
         a = self.display_to_iface.get(self.var_a.get(), "")
         b = self.display_to_iface.get(self.var_b.get(), "")
         net = self.var_net.get().strip() or DEFAULT_INTERNAL_NET
+        hr_net = self.var_hr_net.get().strip() or HR_INTERNAL_NET
         if not a or not b:
             messagebox.showwarning("提示", "请先选择 A 和 B 网卡")
             return
@@ -314,9 +328,16 @@ class RouterApp:
             messagebox.showerror("错误", f"无法获取 {b} 的网关")
             return
 
-        # 组合两条路由命令，一次提权执行
-        cmd = (f"ip route replace default via {gw_a} dev {a} "
-               f"&& ip route replace {net} via {gw_b} dev {b}")
+        # 构造多个网段的路由命令
+        nets = [net, hr_net]
+        # 去重（如果两个网段相同则只加一次）
+        unique_nets = list(dict.fromkeys(nets))
+
+        cmd_parts = [f"ip route replace default via {gw_a} dev {a}"]
+        for n in unique_nets:
+            cmd_parts.append(f"ip route replace {n} via {gw_b} dev {b}")
+        cmd = " && ".join(cmd_parts)
+
         if not messagebox.askyesno("确认", f"将执行:\n{cmd}\n\n确认?"):
             return
 
@@ -333,8 +354,15 @@ class RouterApp:
     def cancel_routes(self):
         """撤销路由设置：删除内网路由并删除手动加的默认路由（交还 DHCP）"""
         net = self.var_net.get().strip() or DEFAULT_INTERNAL_NET
-        # 删内网路由；删默认路由（优先删手动加的 metric 0 那条，DHCP 默认路由保留接管）
-        cmd = f"ip route del {net} 2>/dev/null || true; ip route del default 2>/dev/null || true"
+        hr_net = self.var_hr_net.get().strip() or HR_INTERNAL_NET
+        nets = [net, hr_net]
+        unique_nets = list(dict.fromkeys(nets))
+
+        # 删除所有内网路由，再删除默认路由
+        del_cmds = [f"ip route del {n} 2>/dev/null || true" for n in unique_nets]
+        del_cmds.append("ip route del default 2>/dev/null || true")
+        cmd = "; ".join(del_cmds)
+
         if not messagebox.askyesno("确认", f"将撤销路由设置:\n{cmd}\n\n确认?"):
             return
         self.log(f"[执行] {cmd}")
